@@ -331,12 +331,21 @@ def _validate_header_and_blocks(data: bytes, diags: List[Diagnostic]) -> Tuple[O
 # ---------------------------------------------------------------------------
 
 
-def _parse_structure(data: bytes, h: Header, layout: BlockLayout, diags: List[Diagnostic]) -> Tuple[List[Node], Optional[Node], List[StreamItem], Dict[str, Node]]:
+def _parse_structure(data: bytes, h: Header, layout: BlockLayout, diags: List[Diagnostic],
+                     keep_stream: bool = True) -> Tuple[List[Node], Optional[Node], List[StreamItem], Dict[str, Node]]:
     nodes: List[Node] = []
     stream: List[StreamItem] = []
     by_path: Dict[str, Node] = {}
     stack: List[Node] = []
     root: Optional[Node] = None
+    # Property names are referenced by offset; large trees repeat the same
+    # name offset thousands of times (phandle/reg/status/...).  Cache the
+    # decoded name per strings-block offset; the block is immutable.
+    name_cache: Dict[int, str] = {}
+
+    def emit(item: StreamItem) -> None:
+        if keep_stream:
+            stream.append(item)
 
     walk_end = min(layout.struct_end_decl, len(data))
     pos = layout.struct_start
@@ -351,7 +360,7 @@ def _parse_structure(data: bytes, h: Header, layout: BlockLayout, diags: List[Di
         pos += 4
 
         if token == FDT_NOP:
-            stream.append(StreamItem("nop", token_off, token_off + 4))
+            emit(StreamItem("nop", token_off, token_off + 4))
             continue
 
         if token == FDT_BEGIN_NODE:
@@ -422,13 +431,13 @@ def _parse_structure(data: bytes, h: Header, layout: BlockLayout, diags: List[Di
                 root = node
             nodes.append(node)
             by_path[path] = node
-            stream.append(StreamItem("begin", token_off, name_field_end, node=node))
+            emit(StreamItem("begin", token_off, name_field_end, node=node))
             stack.append(node)
             pos = name_field_end
             continue
 
         if token == FDT_END_NODE:
-            stream.append(StreamItem("end_node", token_off, token_off + 4))
+            emit(StreamItem("end_node", token_off, token_off + 4))
             if not stack:
                 diags.append(
                     Diagnostic(
@@ -477,19 +486,25 @@ def _parse_structure(data: bytes, h: Header, layout: BlockLayout, diags: List[Di
                     )
                 )
             else:
-                nul = data.find(b"\x00", str_abs, str_block_end)
-                if nul < 0:
-                    diags.append(
-                        Diagnostic(
-                            "string_unterminated",
-                            f"property name at strings offset {nameoff} (file offset {str_abs}) has no NUL terminator",
-                            offset=str_abs,
-                            details={"kind": "property_name", "nameoff": nameoff},
-                        )
-                    )
-                else:
-                    name = data[str_abs:nul].decode("utf-8", "replace")
+                cached_name = name_cache.get(nameoff)
+                if cached_name is not None:
+                    name = cached_name
                     name_abs = str_abs
+                else:
+                    nul = data.find(b"\x00", str_abs, str_block_end)
+                    if nul < 0:
+                        diags.append(
+                            Diagnostic(
+                                "string_unterminated",
+                                f"property name at strings offset {nameoff} (file offset {str_abs}) has no NUL terminator",
+                                offset=str_abs,
+                                details={"kind": "property_name", "nameoff": nameoff},
+                            )
+                        )
+                    else:
+                        name = data[str_abs:nul].decode("utf-8", "replace")
+                        name_abs = str_abs
+                        name_cache[nameoff] = name
 
             value: bytes = b""
             if data_end > walk_end:
@@ -509,7 +524,7 @@ def _parse_structure(data: bytes, h: Header, layout: BlockLayout, diags: List[Di
                              data_start, length, value, span_end)
                 if current_parent() is not None:
                     current_parent().props.append(prop)
-                stream.append(StreamItem("prop", token_off, min(span_end, walk_end), prop=prop))
+                emit(StreamItem("prop", token_off, min(span_end, walk_end), prop=prop))
                 break
             value = data[data_start:data_end]
 
@@ -537,13 +552,13 @@ def _parse_structure(data: bytes, h: Header, layout: BlockLayout, diags: List[Di
                 prop = Prop(name, parent, token_off, nameoff_off, nameoff, name_abs,
                             data_start, length, value, span_end)
                 parent.props.append(prop)
-                stream.append(StreamItem("prop", token_off, span_end, prop=prop))
+                emit(StreamItem("prop", token_off, span_end, prop=prop))
 
             pos = span_end
             continue
 
         if token == FDT_END:
-            stream.append(StreamItem("end", token_off, token_off + 4))
+            emit(StreamItem("end", token_off, token_off + 4))
             end_seen = True
             pos += 4
             break
@@ -673,8 +688,13 @@ def _check_phandles(doc: DtbDocument, diags: List[Diagnostic]) -> None:
                         )
 
 
-def parse_document(data: bytes) -> DtbDocument:
-    """Parse and fully validate a DTB blob. Never raises for bad input."""
+def parse_document(data: bytes, keep_stream: bool = True) -> DtbDocument:
+    """Parse and fully validate a DTB blob. Never raises for bad input.
+
+    ``keep_stream=False`` skips building the token-stream item list (needed
+    only by the byte-preserving exporter) and is used by the optimized order
+    validation path that only needs nodes/props/diagnostics/address map.
+    """
     diags: List[Diagnostic] = []
     if not isinstance(data, (bytes, bytearray)):
         data = bytes(data)
@@ -687,7 +707,7 @@ def parse_document(data: bytes) -> DtbDocument:
             stream=[], rsv_block=b"", rsv_end=0, mem_reservations=[], node_by_path={},
         )
 
-    nodes, root, stream, by_path = _parse_structure(data, h, layout, diags)
+    nodes, root, stream, by_path = _parse_structure(data, h, layout, diags, keep_stream=keep_stream)
 
     rsv_block = data[layout.rsv_start:layout.rsv_end] if layout.rsv_end >= layout.rsv_start else b""
     doc = DtbDocument(
@@ -812,8 +832,15 @@ def intervals_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> boo
     return max(a_start, b_start) < min(a_end, b_end)
 
 
-def build_address_map(doc: DtbDocument) -> AddressMap:
-    diags: List[Diagnostic] = []
+def _decode_reg_intervals(
+    doc: DtbDocument,
+    diags: List[Diagnostic],
+) -> Tuple[List[RegInterval], List[str], List[str]]:
+    """Decode every enabled node's ``reg`` into positive intervals.
+
+    Shared, order-preserving decoding used by both the baseline
+    :func:`build_address_map` and the optimized sweep-line variant.
+    """
     intervals: List[RegInterval] = []
     enabled: List[str] = []
     disabled: List[str] = []
@@ -897,13 +924,27 @@ def build_address_map(doc: DtbDocument) -> AddressMap:
                 ac=ac, sc=sc, offset=reg.data_offset, entry_index=idx, is_memory=is_memory,
             ))
 
-    memory_iv = [i for i in intervals if i.is_memory]
-    others = [i for i in intervals if not i.is_memory]
+    return intervals, enabled, disabled
+
+
+def _naive_node_overlaps(others: List[RegInterval]) -> List[Tuple[RegInterval, RegInterval]]:
+    """O(N^2) pairwise overlap scan; pair order is (i, j) with i<j in list order."""
     overlaps: List[Tuple[RegInterval, RegInterval]] = []
     for i in range(len(others)):
         for j in range(i + 1, len(others)):
-            if intervals_overlap(others[i].address, others[i].end, others[j].address, others[j].end):
+            if intervals_overlap(others[i].address, others[i].end,
+                                 others[j].address, others[j].end):
                 overlaps.append((others[i], others[j]))
+    return overlaps
+
+
+def build_address_map(doc: DtbDocument) -> AddressMap:
+    diags: List[Diagnostic] = []
+    intervals, enabled, disabled = _decode_reg_intervals(doc, diags)
+
+    memory_iv = [i for i in intervals if i.is_memory]
+    others = [i for i in intervals if not i.is_memory]
+    overlaps = _naive_node_overlaps(others)
 
     return AddressMap(
         intervals=intervals,

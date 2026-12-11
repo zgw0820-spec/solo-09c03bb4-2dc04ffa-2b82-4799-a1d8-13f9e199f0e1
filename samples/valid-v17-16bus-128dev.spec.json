@@ -1,0 +1,39 @@
+{
+  "scale": "16_buses_x_128_peripherals",
+  "buses": 16,
+  "peripherals_per_bus": 128,
+  "peripheral_total": 2048,
+  "slots": 32,
+  "memory": {
+    "path": "/memory@80000000",
+    "start": 2147483648,
+    "size": 2147483648,
+    "start_hex": "0x80000000",
+    "size_hex": "0x80000000",
+    "enabled": true,
+    "contains_firmware": true
+  },
+  "firmware": {
+    "path": "/firmware@80000000",
+    "start": 2147483648,
+    "size": 2097152,
+    "start_hex": "0x80000000",
+    "size_hex": "0x200000",
+    "enabled": true,
+    "unique_phandle": 1
+  },
+  "phandles_unique": true,
+  "reg_ranges_non_overlapping": true,
+  "acceptance_workload": {
+    "orders_per_slot": 3,
+    "operations": [
+      "set_status <bus path> -> disabled (stop bus)",
+      "put_reservation dma-pool shared start=0x90000000 size=0x2000000",
+      "put_reservation slot-excl-<i> exclusive (see large_slot_reservation(i))"
+    ]
+  },
+  "file": "valid-v17-16bus-128dev.dtb",
+  "size_bytes": 257188,
+  "nodes": 2069,
+  "properties": 10354
+}

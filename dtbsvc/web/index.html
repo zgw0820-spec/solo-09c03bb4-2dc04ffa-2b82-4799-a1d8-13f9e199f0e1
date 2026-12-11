@@ -116,6 +116,24 @@
       </div>
       <div id="slot-summary" class="muted" style="margin-top:8px"></div>
     </section>
+
+    <section class="card">
+      <h2><span class="n">4</span> 运行诊断与引擎模式（PID 不变的热切换）</h2>
+      <div class="row">
+        <span class="pill" id="diag-mode-pill">mode: …</span>
+        <span class="muted" id="diag-pid"></span>
+        <span style="flex:1"></span>
+        <button class="small ghost" onclick="refreshDiagnostics()">刷新</button>
+      </div>
+      <div id="diag-summary" class="muted" style="margin:8px 0;line-height:1.7"></div>
+      <pre class="out" id="diag-out" style="max-height:240px">加载诊断中…</pre>
+      <div class="row">
+        <button class="small" onclick="switchMode('optimized')">切到 optimized</button>
+        <button class="small ghost" onclick="switchMode('baseline')">回退 baseline</button>
+        <button class="small ghost" onclick="reclaimMemory()">回收堆内存</button>
+      </div>
+      <div class="muted" style="margin-top:6px">默认 baseline（原始实现）；optimized 为快照缓存 + 扫描线地址图。两模式报错偏移与导出 .dtb 逐字节一致；切换不重启、不丢已提交状态、在途请求不失败。</div>
+    </section>
   </div>
 
   <!-- ============================ RIGHT COLUMN =========================== -->
@@ -218,7 +236,8 @@ function escapeHtml(s){ return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":
 
 async function init() {
   try { const h = await api("GET","/healthz");
-    document.getElementById("health-pill").textContent = "● " + h.data.status + " v" + h.data.version;
+    document.getElementById("health-pill").textContent = "● " + h.data.status + " v" + h.data.version
+      + (h.data.mode ? " · " + h.data.mode + " · pid " + h.data.pid : "");
     document.getElementById("health-pill").className = "pill ok";
   } catch(e){ document.getElementById("health-pill").textContent = "服务不可达"; }
   const s = await api("GET","/samples");
@@ -371,7 +390,44 @@ async function deleteBase(){
   else { document.getElementById("base-out").textContent = JSON.stringify(r.data,null,2);
          toast("删除被拒绝："+(r.data.error?.code||""),"bad"); }
 }
+
+// ---------------- diagnostics + hot mode switch ----------------
+function fmtMs(st){ if(!st) return "-"; return `avg ${st.avg_ms}ms · p95 ${st.p95_ms} · max ${st.max_ms} · n=${st.count}`; }
+async function refreshDiagnostics(){
+  let r;
+  try { r = await api("GET","/diagnostics"); }
+  catch(e){ document.getElementById("diag-out").textContent = "诊断不可达："+e; return; }
+  const d = r.data;
+  const pill = document.getElementById("diag-mode-pill");
+  pill.textContent = "mode: " + d.mode + "  (pid " + d.pid + ")";
+  pill.className = "pill " + (d.mode==="optimized" ? "ok" : "");
+  document.getElementById("diag-pid").textContent =
+    `在途 ${d.in_flight} · 请求 ${d.requests_total} · 5xx ${d.errors.server_5xx} · 拒单 ${d.errors.order_rejected_422} · RSS ${d.memory.rss_mib??"-"} MiB · uptime ${d.uptime_seconds}s`;
+  const t = d.timings_ms || {};
+  document.getElementById("diag-summary").innerHTML =
+    `解析 parse：<b>${escapeHtml(fmtMs(t.parse))}</b><br>` +
+    `仲裁 arbitration：<b>${escapeHtml(fmtMs(t.arbitration))}</b><br>` +
+    `导出 export：<b>${escapeHtml(fmtMs(t.export))}</b>` +
+    (d.last_mode_switch ? `<br>上次切换：${escapeHtml(d.last_mode_switch.previous_mode)} → ${escapeHtml(d.last_mode_switch.mode)} @ ${escapeHtml(d.last_mode_switch.at||"")}` : "");
+  document.getElementById("diag-out").textContent = JSON.stringify(d, null, 2);
+}
+async function switchMode(mode){
+  const r = await api("POST","/diagnostics/mode",{mode});
+  if (r.status===200 && r.data.ok){
+    toast(`已热切换 ${r.data.previous_mode} → ${r.data.mode}（PID ${r.data.pid} 不变，状态延续）`,"ok");
+    await refreshDiagnostics();
+  } else {
+    toast("模式切换失败："+(r.data.error?.message||r.status),"bad");
+  }
+}
+async function reclaimMemory(){
+  const r = await api("POST","/diagnostics/reclaim");
+  if (r.status===200){ toast(`内存回收完成，RSS ${r.data.rss_mib} MiB`,"ok"); await refreshDiagnostics(); }
+  else toast("回收失败："+r.status,"bad");
+}
+setInterval(()=>{ if(!document.hidden) refreshDiagnostics(); }, 5000);
 init();
+refreshDiagnostics();
 </script>
 </body>
 </html>

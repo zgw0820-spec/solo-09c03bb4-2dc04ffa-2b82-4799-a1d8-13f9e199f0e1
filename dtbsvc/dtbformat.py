@@ -477,15 +477,17 @@ def render_derived(doc: Any, changes: Dict[Tuple[str, str], Change]) -> bytes:
     # 2) walk the original stream, splicing changed items
     out_struct = bytearray()
     added_emitted: set = set()
+    # Index newly-added properties by node path so each BEGIN item does not
+    # scan the whole changes map (large trees have thousands of nodes).
+    added_by_node: Dict[str, List[Tuple[str, Change]]] = {}
+    for (path, pname), ch in changes.items():
+        if not ch.exists_in_base and ch.value is not None:
+            added_by_node.setdefault(path, []).append((pname, ch))
     for item in doc.stream:
         if item.kind == "begin":
             out_struct += data[item.start:item.end]
             node = item.node
-            added = [
-                (pname, ch)
-                for (path, pname), ch in changes.items()
-                if path == node.path and not ch.exists_in_base and ch.value is not None
-            ]
+            added = added_by_node.get(node.path, [])
             for pname, ch in added:
                 out_struct += encode_new_prop(pname, extra_offsets[pname], ch.value)
                 added_emitted.add((node.path, pname))

@@ -56,11 +56,31 @@ def main() -> int:
         print(f"FAIL  service unreachable at {BASE}: {exc}")
         return 1
 
+    # Read-only diagnostics contract + idempotent mode call (does not change
+    # the effective engine mode of the service under test).
+    st, diag = call("GET", "/diagnostics")
+    diag_ok = (st == 200 and isinstance(diag.get("pid"), int)
+               and diag.get("mode") in ("baseline", "optimized")
+               and isinstance(diag.get("in_flight"), int)
+               and "errors" in diag and "timings_ms" in diag
+               and all(k in diag["timings_ms"] for k in ("parse", "arbitration", "export")))
+    check("diagnostics: pid/mode/in_flight/errors/stage timings", diag_ok, str(diag)[:300])
+    pid0 = diag.get("pid")
+    cur_mode = diag.get("mode", "baseline")
+    st, sw = call("POST", "/diagnostics/mode", {"mode": cur_mode})
+    check("mode switch API idempotent (PID stable)",
+          st == 200 and sw.get("ok") and sw.get("pid") == pid0 and sw.get("mode") == cur_mode,
+          str(sw)[:200])
+    st, bad = call("POST", "/diagnostics/mode", {"mode": "bogus"})
+    check("invalid mode rejected with 400", st == 400 and bad.get("error", {}).get("code") == "bad_mode",
+          f"status={st}")
+
     st, samples = call("GET", "/samples")
     ids = {s["id"] for s in samples.get("samples", [])}
     check("seven built-in samples", st == 200 and
           {"valid-v17", "bad-magic", "bad-block-overlap", "bad-token",
            "bad-string-unterminated", "bad-truncated-tail"} <= ids, str(ids))
+    check("16x128 scale sample shipped", "valid-v17-16bus-128dev" in ids, str(sorted(ids)))
 
     for sid, code in (("bad-magic", "bad_magic"),
                       ("bad-block-overlap", "block_overlap"),

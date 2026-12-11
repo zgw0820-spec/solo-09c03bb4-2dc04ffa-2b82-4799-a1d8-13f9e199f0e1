@@ -18,9 +18,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     port = args.port if args.port is not None else int(os.environ.get("PORT", "8000"))
     host = args.host or os.environ.get("HOST", "0.0.0.0")
     max_mb = args.max_body_mb or int(os.environ.get("DTB_MAX_BODY_MB", str(MAX_BODY_DEFAULT_MB)))
-    httpd = create_server(host, port, max_body_mb=max_mb)
-    print(f"dtb-slot-derive {__version__} listening on http://{host}:{port}", flush=True)
+    mode = args.mode or os.environ.get("DTB_DEFAULT_MODE") or os.environ.get("DTB_MODE") or "baseline"
+    httpd = create_server(host, port, max_body_mb=max_mb, mode=mode)
+    svc = getattr(httpd, "service", None)
+    active_mode = svc.mode if svc is not None else mode
+    print(f"dtb-slot-derive {__version__} pid={os.getpid()} mode={active_mode} "
+          f"listening on http://{host}:{port}", flush=True)
     print("catalog: /  |  health: /healthz  |  console: /ui  |  api: /api/v1", flush=True)
+    print("diagnostics: GET /api/v1/diagnostics | switch: POST /api/v1/diagnostics/mode "
+          '{"mode":"optimized|baseline"}', flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -92,6 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--host", default=None)
     sp.add_argument("--port", type=int, default=None)
     sp.add_argument("--max-body-mb", type=int, default=None)
+    sp.add_argument("--mode", choices=["baseline", "optimized"], default=None,
+                    help="initial engine mode (default: baseline; env DTB_DEFAULT_MODE)")
     sp.set_defaults(func=_cmd_serve)
 
     vp = sub.add_parser("validate", help="validate a .dtb file and print offset diagnostics")

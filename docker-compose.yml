@@ -13,6 +13,13 @@ services:
       # published port can be changed with PORT=<host-port> docker compose up.
       PORT: "8000"
       DTB_MAX_BODY_MB: "128"
+      # Bound glibc per-thread arenas so the 32-slot concurrent workload does
+      # not inflate resident memory via fragmented malloc arenas.
+      MALLOC_ARENA_MAX: "2"
+      # Default engine is baseline per spec; set to optimized for the
+      # performance profile out of the box (the /diagnostics/mode API can
+      # still hot-switch at runtime).
+      DTB_DEFAULT_MODE: "${DTB_DEFAULT_MODE:-baseline}"
     healthcheck:
       test:
         - CMD

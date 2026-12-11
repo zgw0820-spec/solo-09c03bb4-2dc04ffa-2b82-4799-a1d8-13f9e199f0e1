@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .dtbformat import Change, describe_value, encode_value, ValueEncodeError, render_derived
 from .dtbparse import (
+    AddressMap,
     Diagnostic,
     DtbDocument,
     build_address_map,
@@ -146,11 +147,25 @@ class OrderRejected(Exception):
         super().__init__(f"order rejected with {len(errors)} conflict/validation error(s)")
 
 
+def _record_stage(store: "Store", name: str, ms: float) -> None:
+    """Optional diagnostics hook; Store may carry a Metrics sink."""
+    metrics = getattr(store, "metrics", None)
+    if metrics is None:
+        return
+    try:
+        metrics.stage(name, getattr(store, "metrics_mode", "baseline")).record(ms)
+    except Exception:  # diagnostics must never affect request processing
+        pass
+
+
 class Store:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.bases: Dict[str, Base] = {}
         self.slots: Dict[str, Slot] = {}
+        # Optional diagnostics sink attached by the HTTP service facade.
+        self.metrics: Any = None
+        self.metrics_mode: str = "baseline"
 
     # ------------------------------------------------------------------ bases
     def add_base(self, name: str, data: bytes, source: str, sample_id: Optional[str] = None) -> Base:
@@ -229,10 +244,14 @@ class Store:
 
     # ------------------------------------------------------------------ order
     def submit_order(self, slot_id: str, operations: List[Dict[str, Any]], dry_run: bool = False) -> Dict[str, Any]:
+        t0 = time.perf_counter()
         with self.lock:
             slot = self.get_slot(slot_id)
             base = self.get_base(slot.base_id)
-            return _process_order(self, slot, base, operations, dry_run)
+            try:
+                return _process_order(self, slot, base, operations, dry_run)
+            finally:
+                _record_stage(self, "order_total", (time.perf_counter() - t0) * 1000.0)
 
 
 # ---------------------------------------------------------------------------
@@ -390,12 +409,24 @@ def _apply_operations(
     return changes, reservations, errors, applied
 
 
-def _check_reservations_against_tree(
-    cand_doc: DtbDocument,
+def analysis_from_address_map(am: AddressMap) -> Dict[str, Any]:
+    return {
+        "enabled_paths": am.enabled_paths,
+        "disabled_paths": am.disabled_paths,
+        "intervals": [i.to_dict() for i in am.intervals],
+        "memory_intervals": [i.to_dict() for i in am.memory_intervals],
+        "node_reg_overlaps": [
+            {"a": x.to_dict(), "b": y.to_dict()} for x, y in am.node_overlaps
+        ],
+    }
+
+
+def reservation_tree_errors(
+    am: AddressMap,
     reservations: Dict[str, Reservation],
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+) -> List[Dict[str, Any]]:
+    """All reservation-vs-tree rule errors for a (possibly derived) map."""
     errors: List[Dict[str, Any]] = []
-    am = build_address_map(cand_doc)
     for d in am.diagnostics:
         errors.append(d.to_dict())
 
@@ -410,6 +441,7 @@ def _check_reservations_against_tree(
         })
 
     res_list = list(reservations.values())
+    others = am.other_intervals()  # build the filtered list once per check
     for r in res_list:
         if not memory_union:
             break  # already reported
@@ -420,7 +452,7 @@ def _check_reservations_against_tree(
                           f"/memory reg {[(f'{a:#x}', f'{b:#x}') for a, b in memory_union]}",
                 "details": {"reservation": r.to_dict(), "memory": memory_info},
             })
-        for iv in am.other_intervals():
+        for iv in others:
             if intervals_overlap(r.start, r.end, iv.address, iv.end):
                 errors.append({
                     "code": "reservation_overlaps_node_reg",
@@ -446,16 +478,18 @@ def _check_reservations_against_tree(
                               f"at [{max(a.start, b.start):#x}, {min(a.end, b.end):#x})",
                     "details": {"a": a.to_dict(), "b": b.to_dict()},
                 })
+    return errors
 
-    analysis = {
-        "enabled_paths": am.enabled_paths,
-        "disabled_paths": am.disabled_paths,
-        "intervals": [i.to_dict() for i in am.intervals],
-        "memory_intervals": memory_info,
-        "node_reg_overlaps": [
-            {"a": x.to_dict(), "b": y.to_dict()} for x, y in am.node_overlaps
-        ],
-    }
+
+def _check_reservations_against_tree(
+    cand_doc: DtbDocument,
+    reservations: Dict[str, Reservation],
+    address_map: Optional[AddressMap] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    errors: List[Dict[str, Any]] = []
+    am = address_map if address_map is not None else build_address_map(cand_doc)
+    errors.extend(reservation_tree_errors(am, reservations))
+    analysis = analysis_from_address_map(am)
     return errors, analysis
 
 
@@ -544,8 +578,13 @@ def _process_order(
 
     if not op_errors:
         try:
+            t_render = time.perf_counter()
             derived_bytes = render_derived(base.doc, candidate_changes)
+            _record_stage(store, "export", (time.perf_counter() - t_render) * 1000.0)
+
+            t_parse = time.perf_counter()
             derived_doc = parse_document(derived_bytes)
+            _record_stage(store, "parse", (time.perf_counter() - t_parse) * 1000.0)
             if not derived_doc.ok:
                 for d in derived_doc.errors:
                     semantic_errors.append({
@@ -555,9 +594,11 @@ def _process_order(
                         "details": d.details,
                     })
             else:
+                t_arb = time.perf_counter()
                 tree_errors, analysis = _check_reservations_against_tree(derived_doc, candidate_res)
                 semantic_errors.extend(tree_errors)
                 semantic_errors.extend(_check_cross_slot(store, base.id, slot.id, candidate_res))
+                _record_stage(store, "arbitration", (time.perf_counter() - t_arb) * 1000.0)
         except Exception as exc:  # defensive: engine bug must not kill server
             semantic_errors.append({"code": "order_processing_error",
                                    "reason": f"{type(exc).__name__}: {exc}"})
@@ -644,8 +685,7 @@ def tree_view(doc: DtbDocument, am=None) -> List[Dict[str, Any]]:
     return [node_view(n, reg_by_path) for n in doc.nodes]
 
 
-def base_view(base: Base, detailed: bool = False) -> Dict[str, Any]:
-    am = build_address_map(base.doc)
+def base_view(base: Base, detailed: bool = False, am: Optional[AddressMap] = None) -> Dict[str, Any]:
     view: Dict[str, Any] = {
         "id": base.id,
         "name": base.name,
@@ -666,6 +706,8 @@ def base_view(base: Base, detailed: bool = False) -> Dict[str, Any]:
         "warnings": [d.to_dict() for d in base.doc.diagnostics if d.severity == "warning"],
     }
     if detailed:
+        if am is None:
+            am = build_address_map(base.doc)
         h = base.doc.header
         view["header"] = h.as_dict() if h else None
         view["blocks"] = {
